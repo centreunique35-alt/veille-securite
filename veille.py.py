@@ -1,0 +1,348 @@
+# -*- coding: utf-8 -*-
+"""
+VEILLE SECURITE MALI / NIGER / BURKINA  -  version 3
+Modes :
+  py veille.py pc       -> cree rapport.html sur le PC (n'envoie rien)
+  py veille.py matin    -> envoie par email les NOUVELLES infos (urgentes + normales)
+  py veille.py urgent   -> envoie par email seulement les NOUVELLES urgences
+Uniquement des sources publiques. Aucune bibliotheque a installer.
+"""
+import sys
+import os
+import re
+import json
+import html
+import hashlib
+import smtplib
+import unicodedata
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone, timedelta
+from email.header import Header
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.utils import parsedate_to_datetime
+
+MODE = sys.argv[1] if len(sys.argv) > 1 else "pc"
+FICHIER_DEJA = "deja_envoye.json"
+AGE_MAX_HEURES = 48
+MAX_URGENTES = 10
+MAX_NORMALES = 5
+
+# ----------------------------------------------------------------- SOURCES
+def gnews(q):
+    return ("https://news.google.com/rss/search?q=" + q.replace(" ", "+")
+            + "&hl=fr&gl=ML&ceid=ML:fr")
+
+SOURCES = [
+    ("Google News", gnews("Mali sécurité attaque when:2d")),
+    ("Google News", gnews("Niger sécurité attaque when:2d")),
+    ("Google News", gnews("Burkina Faso sécurité attaque when:2d")),
+    ("Google News", gnews("Bamako when:1d")),
+    ("RFI", "https://www.rfi.fr/fr/afrique/rss"),
+    ("Mali Actu", "https://maliactu.net/feed/"),
+    ("Maliweb", "https://www.maliweb.net/feed"),
+    ("Burkina24", "https://burkina24.com/feed/"),
+    ("ActuNiger", "https://www.actuniger.com/feed"),
+    ("Studio Tamani", "https://www.studiotamani.org/feed"),
+]
+
+# ----------------------------------------------------------------- MOTS-CLES
+def norm(t):
+    t = unicodedata.normalize("NFD", t.lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    return t.replace("\u2019", "'")
+
+def contient(texte, mots):
+    for m in mots:
+        if re.search(r"(?<![a-z0-9])" + re.escape(m) + r"(?![a-z0-9])", texte):
+            return True
+    return False
+
+PAYS = ["mali", "niger", "burkina", "burkina faso", "bamako", "niamey",
+        "ouagadougou", "gao", "tombouctou", "kidal", "mopti", "sikasso",
+        "segou", "kayes", "menaka", "tillaberi", "agadez", "diffa", "zinder",
+        "maradi", "dosso", "tahoua", "sahel", "azawad", "liptako", "ansongo",
+        "koulikoro", "kati", "ber", "tessit", "boni", "hombori"]
+
+SPORT = ["football", "footballeur", "footballeurs", "ligue des champions",
+         "coupe d'afrique", "can", "aigles", "eperviers", "etalons", "match",
+         "matchs", "championnat", "basket", "handball", "tennis", "cyclisme",
+         "transfert", "mercato", "sport", "fifa", "caf", "buteur", "stade",
+         "classement", "tournoi", "rugby", "athletisme", "lutte"]
+
+FORTS = ["attaque", "attaques", "attaque armee", "attentat", "explosion",
+         "embuscade", "enlevement", "enleve", "enleves", "kidnapping", "otage",
+         "otages", "jihadiste", "jihadistes", "jnim", "etat islamique",
+         "terroriste", "terroristes", "assassine", "massacre", "coup d'etat",
+         "tentative de coup", "couvre-feu", "frappe aerienne",
+         "frappes aeriennes", "frappe de drone", "frappes de drone",
+         "bombardement", "evasion", "mutinerie", "fusillade", "combats",
+         "affrontements", "blocus", "rebelles", "fama", "famas"]
+
+ACCIDENT = ["accident", "collision", "naufrage", "incendie", "inondation",
+            "inondations", "effondrement", "noyade", "chavire"]
+VICTIMES = ["morts", "mort", "tues", "tue", "blesses", "victimes", "bilan",
+            "disparus"]
+POLITIQUE = ["gouvernement", "transition", "junte", "president", "ministre",
+             "election", "elections", "assimi", "goita", "tiani", "traore",
+             "cedeao", "aes", "sanctions", "politique", "diplomatique",
+             "negociation", "negociations", "referendum", "charte"]
+
+LIEUX = [
+    ("Bamako", "bamako"), ("Gao", "gao"), ("Tombouctou", "tombouctou"),
+    ("Kidal", "kidal"), ("Mopti", "mopti"), ("Sikasso", "sikasso"),
+    ("Ségou", "segou"), ("Kayes", "kayes"), ("Ménaka", "menaka"),
+    ("Koulikoro", "koulikoro"), ("Niamey", "niamey"),
+    ("Tillabéri", "tillaberi"), ("Agadez", "agadez"), ("Diffa", "diffa"),
+    ("Zinder", "zinder"), ("Maradi", "maradi"), ("Dosso", "dosso"),
+    ("Tahoua", "tahoua"), ("Ouagadougou", "ouagadougou"),
+    ("Burkina Faso", "burkina"), ("Mali", "mali"), ("Niger", "niger"),
+]
+
+# ----------------------------------------------------------------- LECTURE
+def telecharger(url):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (veille-securite)"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.read()
+
+def nom(el):
+    return el.tag.split("}")[-1].lower()
+
+def texte_de(el, *noms):
+    for c in el.iter():
+        if nom(c) in noms and c is not el:
+            t = "".join(c.itertext()).strip()
+            if t:
+                return t
+    return ""
+
+def lire_date(s):
+    if not s:
+        return None
+    try:
+        d = parsedate_to_datetime(s)
+    except Exception:
+        try:
+            d = datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
+        except Exception:
+            return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc)
+
+def trouver_image(it, brut):
+    for c in it.iter():
+        n = nom(c)
+        if n in ("content", "thumbnail", "enclosure") and c.attrib.get("url"):
+            t = c.attrib.get("type", "")
+            u = c.attrib["url"]
+            if (t.startswith("image") or n == "thumbnail"
+                    or re.search(r"\.(jpe?g|png|webp)(\?|$)", u, re.I)):
+                return u
+    m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', brut or "", re.I)
+    if m and m.group(1).startswith("http"):
+        return m.group(1)
+    return ""
+
+def nettoyer(t):
+    t = html.unescape(re.sub(r"<[^>]+>", " ", t or ""))
+    return re.sub(r"\s+", " ", t).strip()
+
+def lire_flux(source, url):
+    data = telecharger(url)
+    racine = ET.fromstring(data)
+    resultat = []
+    for it in racine.iter():
+        if nom(it) not in ("item", "entry"):
+            continue
+        titre = nettoyer(texte_de(it, "title"))
+        lien = ""
+        for c in it:
+            if nom(c) == "link":
+                lien = c.attrib.get("href") or (c.text or "").strip()
+                if lien:
+                    break
+        brut = ""
+        for c in it:
+            if nom(c) in ("encoded", "description", "summary", "content"):
+                brut += " " + "".join(c.itertext())
+        date = lire_date(texte_de(it, "pubdate", "published", "updated", "date"))
+        if not titre or not lien:
+            continue
+        resultat.append({
+            "source": source, "titre": titre, "lien": lien,
+            "resume": nettoyer(brut), "date": date,
+            "image": trouver_image(it, brut),
+        })
+    return resultat
+
+# ----------------------------------------------------------------- ANALYSE
+def analyser(a):
+    titre_n = norm(a["titre"])
+    tout_n = norm(a["titre"] + " " + a["resume"][:400])
+    if not contient(tout_n, PAYS):
+        return None
+    if contient(titre_n, SPORT):
+        return None
+    fort = contient(tout_n, FORTS)
+    accident = contient(tout_n, ACCIDENT)
+    victimes = contient(tout_n, VICTIMES)
+    if fort:
+        type_ = "Attaque / conflit"
+    elif accident:
+        type_ = "Accident"
+    elif contient(tout_n, POLITIQUE):
+        type_ = "Politique"
+    else:
+        type_ = "Autre"
+    urgent = fort or (accident and victimes)
+    lieu = "non précisé"
+    for affiche, cle in LIEUX:
+        if contient(tout_n, [cle]):
+            lieu = affiche
+            break
+    a["type"] = type_
+    a["niveau"] = "URGENT" if urgent else "NORMAL"
+    a["lieu"] = lieu
+    a["id"] = hashlib.sha1(a["lien"].encode("utf-8")).hexdigest()[:16]
+    return a
+
+def collecter():
+    vus_titres = set()
+    infos = []
+    limite = datetime.now(timezone.utc) - timedelta(hours=AGE_MAX_HEURES)
+    for source, url in SOURCES:
+        try:
+            articles = lire_flux(source, url)
+            print("OK  ", source, len(articles), "articles")
+        except Exception as e:
+            print("ERREUR", source, "->", e)
+            continue
+        for a in articles:
+            if a["date"] and a["date"] < limite:
+                continue
+            a = analyser(a)
+            if not a:
+                continue
+            cle = norm(re.sub(r"\s-\s[^-]+$", "", a["titre"]))
+            if cle in vus_titres:
+                continue
+            vus_titres.add(cle)
+            infos.append(a)
+    ancien = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    infos.sort(key=lambda x: x["date"] or ancien, reverse=True)
+    infos.sort(key=lambda x: 0 if x["niveau"] == "URGENT" else 1)
+    return infos
+
+# ----------------------------------------------------------------- HTML
+def carte(a):
+    urgent = a["niveau"] == "URGENT"
+    couleur = "#c62828" if urgent else "#1565c0"
+    d = a["date"].strftime("%d/%m/%Y %H:%M UTC") if a["date"] else "date inconnue"
+    resume = a["resume"][:220]
+    if len(a["resume"]) > 220:
+        resume += "…"
+    if resume.strip().lower() == a["titre"].strip().lower():
+        resume = ""
+    img = ""
+    if a["image"]:
+        img = ('<img src="%s" alt="" style="width:100%%;max-height:200px;'
+               'object-fit:cover;border-radius:6px;margin:8px 0">'
+               % html.escape(a["image"]))
+    return (
+        '<div style="border:1px solid #ddd;border-left:6px solid %s;'
+        'border-radius:8px;padding:12px;margin:12px 0;background:#fff">'
+        '<span style="background:%s;color:#fff;font-size:12px;font-weight:bold;'
+        'padding:2px 8px;border-radius:10px">%s</span> '
+        '<span style="color:#555;font-size:12px">%s</span>'
+        '<div style="font-size:16px;font-weight:bold;margin:8px 0">%s</div>'
+        '%s'
+        '<div style="color:#333;font-size:14px">%s</div>'
+        '<div style="color:#666;font-size:12px;margin-top:6px">'
+        '📍 %s · 🕒 %s · 📰 %s</div>'
+        '<div style="margin-top:8px"><a href="%s" style="color:%s;'
+        'font-weight:bold">Lire l\'article</a></div></div>'
+        % (couleur, couleur, a["niveau"], html.escape(a["type"]),
+           html.escape(a["titre"]), img, html.escape(resume),
+           html.escape(a["lieu"]), d, html.escape(a["source"]),
+           html.escape(a["lien"]), couleur)
+    )
+
+def page(titre, infos):
+    corps = "".join(carte(a) for a in infos) or "<p>Aucune information.</p>"
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '</head><body style="font-family:Arial,sans-serif;background:#f4f4f4;'
+        'max-width:640px;margin:auto;padding:10px">'
+        '<h2 style="margin:6px 0">%s</h2>%s'
+        '<p style="color:#888;font-size:11px">Sources publiques uniquement. '
+        'Les infos sont automatiques : à vérifier avant toute décision.</p>'
+        '</body></html>' % (html.escape(titre), corps)
+    )
+
+# ----------------------------------------------------------------- EMAIL
+def envoyer(sujet, contenu_html):
+    user = os.environ.get("GMAIL_USER", "").strip()
+    mdp = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    dest = os.environ.get("MAIL_TO", "").strip() or user
+    if not user or not mdp:
+        print("Email non envoyé : GMAIL_USER / GMAIL_APP_PASSWORD absents.")
+        return False
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = Header(sujet, "utf-8")
+    msg["From"] = user
+    msg["To"] = dest
+    msg.attach(MIMEText(contenu_html, "html", "utf-8"))
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
+        s.login(user, mdp)
+        s.sendmail(user, [d.strip() for d in dest.split(",")], msg.as_string())
+    print("Email envoyé à", dest)
+    return True
+
+def charger_deja():
+    try:
+        with open(FICHIER_DEJA, "r", encoding="utf-8") as f:
+            return list(json.load(f))
+    except Exception:
+        return []
+
+def sauver_deja(liste):
+    with open(FICHIER_DEJA, "w", encoding="utf-8") as f:
+        json.dump(liste[-3000:], f)
+
+# ----------------------------------------------------------------- PRINCIPAL
+def main():
+    infos = collecter()
+    nb_u = sum(1 for a in infos if a["niveau"] == "URGENT")
+    print("Total :", len(infos), "infos dont", nb_u, "urgentes")
+    maintenant = datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
+
+    if MODE == "pc":
+        with open("rapport.html", "w", encoding="utf-8") as f:
+            f.write(page("Veille sécurité — " + maintenant, infos))
+        print("rapport.html créé.")
+        return
+
+    deja = charger_deja()
+    nouvelles = [a for a in infos if a["id"] not in deja]
+    urgentes = [a for a in nouvelles if a["niveau"] == "URGENT"][:MAX_URGENTES]
+    normales = [a for a in nouvelles if a["niveau"] != "URGENT"][:MAX_NORMALES]
+    if MODE == "urgent":
+        normales = []
+    choisies = urgentes + normales
+    if not choisies:
+        print("Rien de nouveau : aucun email envoyé.")
+        return
+    sujet = "VEILLE Mali/Niger — %d urgente(s), %d autre(s) — %s" % (
+        len(urgentes), len(normales), maintenant)
+    if urgentes:
+        sujet = "🚨 " + sujet
+    if envoyer(sujet, page("Veille sécurité — " + maintenant, choisies)):
+        deja += [a["id"] for a in choisies]
+        sauver_deja(deja)
+
+if __name__ == "__main__":
+    main()
