@@ -13,15 +13,18 @@ import re
 import json
 import html
 import hashlib
+import email
+import imaplib
 import smtplib
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
-from email.header import Header
+from email.header import Header, decode_header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import parsedate_to_datetime
+from urllib.parse import quote
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "pc"
 FICHIER_DEJA = "deja_envoye.json"
@@ -31,7 +34,7 @@ MAX_NORMALES = 5
 
 # ----------------------------------------------------------------- SOURCES
 def gnews(q):
-    return ("https://news.google.com/rss/search?q=" + q.replace(" ", "+")
+    return ("https://news.google.com/rss/search?q=" + quote(q)
             + "&hl=fr&gl=ML&ceid=ML:fr")
 
 SOURCES = [
@@ -41,7 +44,7 @@ SOURCES = [
     ("Google News", gnews("Bamako when:1d")),
     ("RFI", "https://www.rfi.fr/fr/afrique/rss"),
     ("Mali Actu", "https://maliactu.net/feed/"),
-    ("Maliweb", "https://www.maliweb.net/feed"),
+    ("Maliweb", gnews("site:maliweb.net when:2d")),
     ("Burkina24", "https://burkina24.com/feed/"),
     ("ActuNiger", "https://www.actuniger.com/feed"),
     ("Studio Tamani", "https://www.studiotamani.org/feed"),
@@ -236,14 +239,137 @@ def collecter():
     infos.sort(key=lambda x: 0 if x["niveau"] == "URGENT" else 1)
     return infos
 
+# ------------------------------------------------- MESSAGES WHATSAPP (Gmail)
+# Tu transfères un message WhatsApp vers ton propre Gmail (Partager > Gmail).
+# Le logiciel lit ces emails (envoyés de toi vers toi) et les ajoute au rapport.
+MOIS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+def decoder(valeur):
+    morceaux = []
+    for txt, enc in decode_header(valeur or ""):
+        if isinstance(txt, bytes):
+            try:
+                morceaux.append(txt.decode(enc or "utf-8", errors="replace"))
+            except LookupError:
+                morceaux.append(txt.decode("utf-8", errors="replace"))
+        else:
+            morceaux.append(txt)
+    return "".join(morceaux)
+
+def lire_corps(msg):
+    plein, page_html, pieces = "", "", []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        type_ = part.get_content_type()
+        nom_fichier = part.get_filename()
+        if nom_fichier or not type_.startswith("text/"):
+            pieces.append((decoder(nom_fichier or "fichier"), type_))
+            continue
+        brut = part.get_payload(decode=True)
+        if brut is None:
+            continue
+        try:
+            t = brut.decode(part.get_content_charset() or "utf-8",
+                            errors="replace")
+        except LookupError:
+            t = brut.decode("utf-8", errors="replace")
+        if type_ == "text/plain":
+            plein += t
+        elif type_ == "text/html":
+            page_html += nettoyer(t)
+    texte = re.sub(r"\s+", " ", plein).strip() or page_html.strip()
+    return texte, pieces
+
+def type_de_piece(type_, nom_fichier):
+    n = nom_fichier.lower()
+    if type_.startswith("audio") or n.endswith((".opus", ".ogg", ".mp3", ".m4a", ".aac", ".wav")):
+        return "audio"
+    if type_.startswith("video") or n.endswith((".mp4", ".3gp", ".mov", ".mkv")):
+        return "vidéo"
+    if type_.startswith("image") or n.endswith((".jpg", ".jpeg", ".png", ".webp")):
+        return "image"
+    return "fichier"
+
+def lire_whatsapp(deja):
+    user = os.environ.get("GMAIL_USER", "").strip()
+    mdp = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    if not user or not mdp:
+        print("WhatsApp/Gmail : identifiants absents, étape ignorée.")
+        return []
+    infos = []
+    try:
+        m = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+        m.login(user, mdp)
+        m.select("INBOX", readonly=True)
+        depuis = datetime.now(timezone.utc) - timedelta(days=3)
+        date_txt = "%02d-%s-%d" % (depuis.day, MOIS[depuis.month - 1], depuis.year)
+        _, data = m.search(None, '(FROM "%s" TO "%s" SINCE %s)' % (user, user, date_txt))
+        for num in data[0].split()[-60:]:
+            _, d = m.fetch(num, "(RFC822)")
+            msg = email.message_from_bytes(d[0][1])
+            sujet = decoder(msg.get("Subject", "")).strip()
+            if "VEILLE MALI/NIGER" in sujet.upper():
+                continue  # ce sont nos propres rapports
+            cle = (msg.get("Message-ID") or sujet + str(msg.get("Date"))).strip()
+            ident = "wa-" + hashlib.sha1(cle.encode("utf-8", "replace")).hexdigest()[:16]
+            if ident in deja:
+                continue
+            texte, pieces = lire_corps(msg)
+            date = lire_date(msg.get("Date"))
+            tout = norm(sujet + " " + texte[:800])
+            fort = contient(tout, FORTS)
+            accident = contient(tout, ACCIDENT)
+            victimes = contient(tout, VICTIMES)
+            if fort:
+                type_ = "Attaque / conflit"
+            elif accident:
+                type_ = "Accident"
+            elif contient(tout, POLITIQUE):
+                type_ = "Politique"
+            else:
+                type_ = "Autre"
+            lieu = "non précisé"
+            for affiche, cle_lieu in LIEUX:
+                if contient(tout, [cle_lieu]):
+                    lieu = affiche
+                    break
+            generique = (not sujet) or ("whatsapp" in sujet.lower())
+            titre = (texte[:90] if (generique and texte) else sujet) or "Message WhatsApp"
+            resume = texte
+            pj = [type_de_piece(t, n) for n, t in pieces]
+            if pj:
+                resume += "  📎 Pièce jointe : " + ", ".join(sorted(set(pj)))
+                if "audio" in pj or "vidéo" in pj:
+                    resume += " (la transcription n'est pas encore active)"
+            infos.append({
+                "source": "Groupes WhatsApp", "titre": titre, "lien": "",
+                "resume": resume.strip(), "date": date, "image": "",
+                "type": type_, "lieu": lieu, "id": ident, "wa": True,
+                "niveau": "URGENT" if (fort or (accident and victimes)) else "NORMAL",
+            })
+        m.logout()
+        print("OK   WhatsApp/Gmail", len(infos), "nouveau(x) message(s)")
+    except Exception as e:
+        print("ERREUR WhatsApp/Gmail ->", e)
+    return infos
+
 # ----------------------------------------------------------------- HTML
 def carte(a):
     urgent = a["niveau"] == "URGENT"
     couleur = "#c62828" if urgent else "#1565c0"
     d = a["date"].strftime("%d/%m/%Y %H:%M UTC") if a["date"] else "date inconnue"
-    resume = a["resume"][:220]
-    if len(a["resume"]) > 220:
+    limite_resume = 500 if a.get("wa") else 220
+    resume = a["resume"][:limite_resume]
+    if len(a["resume"]) > limite_resume:
         resume += "…"
+    if a["lien"]:
+        lien_html = ('<div style="margin-top:8px"><a href="%s" style="color:%s;'
+                     'font-weight:bold">Lire l\'article</a></div>'
+                     % (html.escape(a["lien"]), couleur))
+    else:
+        lien_html = ""
     if resume.strip().lower() == a["titre"].strip().lower():
         resume = ""
     img = ""
@@ -262,16 +388,26 @@ def carte(a):
         '<div style="color:#333;font-size:14px">%s</div>'
         '<div style="color:#666;font-size:12px;margin-top:6px">'
         '📍 %s · 🕒 %s · 📰 %s</div>'
-        '<div style="margin-top:8px"><a href="%s" style="color:%s;'
-        'font-weight:bold">Lire l\'article</a></div></div>'
+        '%s</div>'
         % (couleur, couleur, a["niveau"], html.escape(a["type"]),
            html.escape(a["titre"]), img, html.escape(resume),
            html.escape(a["lieu"]), d, html.escape(a["source"]),
-           html.escape(a["lien"]), couleur)
+           lien_html)
     )
 
 def page(titre, infos):
-    corps = "".join(carte(a) for a in infos) or "<p>Aucune information.</p>"
+    wa = [a for a in infos if a.get("wa")]
+    presse = [a for a in infos if not a.get("wa")]
+    corps = ""
+    if wa:
+        corps += "<h3>💬 Messages de tes groupes WhatsApp</h3>"
+        corps += "".join(carte(a) for a in wa)
+    if presse:
+        if wa:
+            corps += "<h3>📰 Presse et médias</h3>"
+        corps += "".join(carte(a) for a in presse)
+    if not corps:
+        corps = "<p>Aucune information.</p>"
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -330,14 +466,16 @@ def main():
     nouvelles = [a for a in infos if a["id"] not in deja]
     urgentes = [a for a in nouvelles if a["niveau"] == "URGENT"][:MAX_URGENTES]
     normales = [a for a in nouvelles if a["niveau"] != "URGENT"][:MAX_NORMALES]
+    messages_wa = lire_whatsapp(deja)[:30]
     if MODE == "urgent":
         normales = []
-    choisies = urgentes + normales
+        messages_wa = [a for a in messages_wa if a["niveau"] == "URGENT"]
+    choisies = messages_wa + urgentes + normales
     if not choisies:
         print("Rien de nouveau : aucun email envoyé.")
         return
-    sujet = "VEILLE Mali/Niger — %d urgente(s), %d autre(s) — %s" % (
-        len(urgentes), len(normales), maintenant)
+    sujet = "VEILLE Mali/Niger — %d urgente(s), %d autre(s), %d WhatsApp — %s" % (
+        len(urgentes), len(normales), len(messages_wa), maintenant)
     if urgentes:
         sujet = "🚨 " + sujet
     if envoyer(sujet, page("Veille sécurité — " + maintenant, choisies)):
