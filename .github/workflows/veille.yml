@@ -1,0 +1,34 @@
+name: veille
+on:
+  schedule:
+    - cron: "0 7 * * *"
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    env:
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GMAIL_USER: ${{ secrets.GMAIL_USER }}
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      MAIL_TO: ${{ secrets.MAIL_TO }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rapport du matin
+        if: github.event.schedule == '0 7 * * *'
+        run: python veille.py matin
+      - name: Urgences
+        if: github.event.schedule != '0 7 * * *'
+        run: python veille.py urgent
+      - name: Sauvegarde
+        run: |
+          git config user.name "veille-bot"
+          git config user.email "bot@example.com"
+          git add deja_envoye.json || true
+          git diff --cached --quiet || (git commit -m "maj" && git push)
