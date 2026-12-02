@@ -17,6 +17,7 @@ jobs:
       MAIL_TO: ${{ secrets.MAIL_TO }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       CALLMEBOT: ${{ secrets.CALLMEBOT }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
