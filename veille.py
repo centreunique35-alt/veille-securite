@@ -13,6 +13,7 @@ import re
 import json
 import html
 import hashlib
+import time
 import email
 import imaplib
 import smtplib
@@ -76,7 +77,9 @@ SPORT = ["football", "footballeur", "footballeurs", "ligue des champions",
          "coupe d'afrique", "can", "aigles", "eperviers", "etalons", "match",
          "matchs", "championnat", "basket", "handball", "tennis", "cyclisme",
          "transfert", "mercato", "sport", "fifa", "caf", "buteur", "stade",
-         "classement", "tournoi", "rugby", "athletisme", "lutte"]
+         "classement", "tournoi", "rugby", "athletisme", "lutte",
+         "coupe du monde", "mondial", "u17", "u20", "u23", "huitiemes",
+         "quarts de finale", "demi-finale", "jeux olympiques", "olympiques"]
 
 FORTS = ["attaque", "attaques", "attaque armee", "attentat", "explosion",
          "embuscade", "enlevement", "enleve", "enleves", "kidnapping", "otage",
@@ -375,17 +378,21 @@ def modeles_gemini(cle):
     bons = []
     for m in liste:
         nom_m = m.get("name", "").replace("models/", "")
-        interdits = ("image", "tts", "live", "audio", "lite", "thinking",
+        interdits = ("image", "tts", "live", "audio", "thinking",
                      "exp", "robotics", "computer")
         ok = ("flash" in nom_m
               and "generateContent" in m.get("supportedGenerationMethods", [])
               and not any(x in nom_m for x in interdits))
         if ok:
             bons.append(nom_m)
-    # les "latest" d'abord, puis les autres du plus récent au plus ancien
-    latest = [n for n in bons if n.endswith("latest")]
-    autres = sorted([n for n in bons if not n.endswith("latest")], reverse=True)
-    return (latest + autres)[:3]
+    # d'abord les modèles courants et stables (quota gratuit le plus large),
+    # puis les autres
+    preferes = ["gemini-flash-latest", "gemini-2.5-flash",
+                "gemini-flash-lite-latest", "gemini-2.5-flash-lite",
+                "gemini-2.0-flash"]
+    debut = [p for p in preferes if p in bons]
+    reste = sorted([n for n in bons if n not in debut], reverse=True)
+    return (debut + reste)[:6]
 
 def resumer_en_francais(infos):
     """Remplace titre/résumé par une version courte en français (si possible)."""
@@ -416,8 +423,23 @@ def resumer_en_francais(infos):
         print("ERREUR IA (liste des modèles) ->", e)
         return
     for modele in modeles:
+        rep = None
+        for essai in (1, 2):
+            try:
+                rep = appel_gemini("models/%s:generateContent" % modele, cle, corps)
+                break
+            except urllib.error.HTTPError as e:
+                print("ERREUR IA", modele, "-> HTTP", e.code, "(essai %d)" % essai)
+                if e.code in (429, 500, 503) and essai == 1:
+                    time.sleep(12)  # on attend un peu puis on réessaie
+                    continue
+                break
+            except Exception as e:
+                print("ERREUR IA", modele, "->", e)
+                break
+        if rep is None:
+            continue
         try:
-            rep = appel_gemini("models/%s:generateContent" % modele, cle, corps)
             texte = rep["candidates"][0]["content"]["parts"][0]["text"]
             texte = re.sub(r"^```(?:json)?|```$", "", texte.strip()).strip()
             resultats = json.loads(texte)
