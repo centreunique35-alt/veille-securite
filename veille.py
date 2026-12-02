@@ -27,7 +27,7 @@ from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "pc"
 FICHIER_DEJA = "deja_envoye.json"
@@ -85,7 +85,10 @@ SPORT = ["football", "footballeur", "footballeurs", "ligue des champions",
          "transfert", "mercato", "sport", "fifa", "caf", "buteur", "stade",
          "classement", "tournoi", "rugby", "athletisme", "lutte",
          "coupe du monde", "mondial", "u17", "u20", "u23", "huitiemes",
-         "quarts de finale", "demi-finale", "jeux olympiques", "olympiques"]
+         "quarts de finale", "demi-finale", "jeux olympiques", "olympiques",
+         "effectif", "joueur", "joueurs", "entraineur", "entraineurs",
+         "real bamako", "stade malien", "djoliba", "usfas", "recrue", "pmu",
+         "paris sportifs", "loterie"]
 
 FORTS = ["attaque", "attaques", "attaque armee", "attentat", "explosion",
          "embuscade", "enlevement", "enleve", "enleves", "kidnapping", "otage",
@@ -506,6 +509,109 @@ def transcrire_medias(items):
             a["lieu"] = lieu
         a.pop("_medias", None)
 
+# ------------------------------------------------- LECTURE DES VRAIS ARTICLES
+UA = "Mozilla/5.0 (veille-securite)"
+
+def telecharger_texte(url, post=None, taille=700000, delai=10):
+    req = urllib.request.Request(url, data=post, headers={
+        "User-Agent": UA,
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+    with urllib.request.urlopen(req, timeout=delai) as r:
+        brut = r.read(taille)
+        charset = "utf-8"
+        try:
+            charset = r.headers.get_content_charset() or "utf-8"
+        except Exception:
+            pass
+    try:
+        return brut.decode(charset, errors="replace")
+    except LookupError:
+        return brut.decode("utf-8", errors="replace")
+
+def vrai_lien(url):
+    """Retrouve le vrai lien d'un article Google News (meilleur effort)."""
+    m = re.search(r"news\.google\.com/(?:rss/)?articles/([^?/#]+)", url)
+    if not m:
+        return url
+    ident = m.group(1)
+    try:  # ancien format : le lien est caché dans l'identifiant
+        brut = base64.urlsafe_b64decode(ident + "=" * (-len(ident) % 4))
+        trouve = re.search(rb"https?://[^\x00-\x20\"<>]+", brut)
+        if trouve:
+            return trouve.group(0).decode("utf-8", "ignore")
+    except Exception:
+        pass
+    try:  # nouveau format : on demande à Google
+        page_g = telecharger_texte("https://news.google.com/articles/" + ident)
+        sg = re.search(r'data-n-a-sg="([^"]+)"', page_g)
+        ts = re.search(r'data-n-a-ts="([^"]+)"', page_g)
+        if not sg or not ts:
+            return None
+        interne = ["garturlreq",
+                   [["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1,
+                     None, None, None, None, None, 0, 1],
+                    "X", "X", 1, [1, 1, 1], 1, 1, None, 0, 0, None, 0],
+                   ident, int(ts.group(1)), sg.group(1)]
+        envoi = json.dumps([[["Fbv4je", json.dumps(interne), None, "generic"]]])
+        rep = telecharger_texte(
+            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            post=urlencode({"f.req": envoi}).encode("utf-8"))
+        bloc = json.loads(rep.split("\n\n")[1])
+        return json.loads(bloc[0][2])[1]
+    except Exception as e:
+        print("ERREUR lien Google News ->", e)
+        return None
+
+def lire_article(url):
+    """Retourne (texte, image) d'une page d'article, ou (None, None)."""
+    try:
+        page_h = telecharger_texte(url)
+    except Exception as e:
+        print("ERREUR article ->", e)
+        return None, None
+    image = ""
+    m = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page_h, re.I) \
+        or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image', page_h, re.I)
+    if m and m.group(1).startswith("http"):
+        image = html.unescape(m.group(1))
+    sans = re.sub(r"(?is)<(script|style|nav|footer|aside|header|form)[^>]*>.*?</\1>", " ", page_h)
+    morceaux = []
+    for p_ in re.findall(r"(?is)<p[^>]*>(.*?)</p>", sans):
+        t = nettoyer(p_)
+        bas = t.lower()
+        if len(t) < 60 or any(x in bas for x in (
+                "cookies", "abonnez", "newsletter", "©", "tous droits",
+                "lire aussi", "partager", "suivez-nous")):
+            continue
+        morceaux.append(t)
+    texte = " ".join(morceaux)[:2500]
+    if len(texte) < 150:
+        d = re.search(r'<meta[^>]+(?:property=["\']og:description["\']|name=["\']description["\'])[^>]+content=["\']([^"\']+)', page_h, re.I)
+        if d:
+            texte = nettoyer(d.group(1))
+    return (texte or None), (image or None)
+
+def enrichir_articles(infos, maximum=15):
+    """Lit les vrais articles pour avoir plus de texte (et une image)."""
+    nb = ok = 0
+    for a in infos:
+        if nb >= maximum:
+            break
+        if a.get("wa") or not a["lien"] or len(a["resume"]) >= 400:
+            continue
+        nb += 1
+        url = vrai_lien(a["lien"])
+        if not url or not url.startswith("http"):
+            continue
+        texte, image = lire_article(url)
+        if texte and len(texte) > len(a["resume"]):
+            a["resume"] = texte
+            ok += 1
+        if image and not a["image"]:
+            a["image"] = image
+        a["lien"] = url
+    print("OK   articles lus :", ok, "sur", nb, "essayés")
+
 # ------------------------------------------------- RESUME + TRADUCTION (IA)
 API_GEMINI = "https://generativelanguage.googleapis.com/v1beta/"
 
@@ -549,11 +655,11 @@ def resumer_en_francais(infos):
     blocs = []
     for i, a in enumerate(cibles, 1):
         blocs.append("n=%d\nTitre: %s\nTexte: %s" % (
-            i, a["titre"][:200], (a["resume"] or a["titre"])[:1200]))
+            i, a["titre"][:200], (a["resume"] or a["titre"])[:2000]))
     consigne = (
         "Tu aides une veille sécurité (Mali, Niger, Burkina Faso). Pour chaque "
         "information ci-dessous, écris EN FRANÇAIS un titre court (traduit si "
-        "besoin) et un résumé de 2 à 3 phrases simples (environ 350 caractères "
+        "besoin) et un résumé de 2 à 3 phrases simples (environ 450 caractères "
         "au maximum), prêt à être envoyé tel quel dans un message WhatsApp. Le "
         "résumé doit contenir les POINTS IMPORTANTS pour comprendre ce qui se "
         "passe : ce qui s'est passé, où et quand, qui est impliqué, le bilan "
@@ -836,6 +942,7 @@ def main():
     if not choisies:
         print("Rien de nouveau : aucun email envoyé.")
         return
+    enrichir_articles(choisies)
     resumer_en_francais(choisies)
     for i, a in enumerate(choisies, 1):
         a["num"] = i
