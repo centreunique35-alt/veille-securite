@@ -23,6 +23,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from email.header import Header, decode_header
+from email import encoders
+from email.mime.base import MIMEBase
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -379,6 +381,7 @@ def lire_whatsapp(deja):
 # ------------------------------------------------- AUDIO / VIDEO (IA)
 MAX_MEDIAS = 3                       # audios/vidéos traités par lancement
 TAILLE_MAX_MEDIA = 12 * 1024 * 1024  # 12 Mo maximum par fichier
+TAILLE_MAX_AUDIOS = 8 * 1024 * 1024   # total des vocaux joints à l'email
 
 def mime_de(type_, nom_fichier):
     n = nom_fichier.lower()
@@ -472,6 +475,10 @@ def transcrire_medias(items):
     nb = 0
     for a in a_faire:
         morceaux = []
+        a_joindre = []
+        langues = []
+        traduit_ok = False
+        meilleur = ""
         for nom_f, type_, donnees in a["_medias"]:
             genre = type_de_piece(type_, nom_f)
             if donnees is None or len(donnees) > TAILLE_MAX_MEDIA:
@@ -481,25 +488,53 @@ def transcrire_medias(items):
                 morceaux.append("(%s non transcrit : limite atteinte pour ce lancement)" % genre)
                 continue
             nb += 1
-            parties = [{"inline_data": {"mime_type": mime_de(type_, nom_f),
+            mime = mime_de(type_, nom_f)
+            nom_genre = "Vocal" if genre == "audio" else "Vidéo"
+            parties = [{"inline_data": {"mime_type": mime,
                                         "data": base64.b64encode(donnees).decode("ascii")}},
                        {"text": consigne}]
             r = generer_json(parties, cle, modeles)
             if isinstance(r, list) and r:
                 r = r[0]
             if isinstance(r, dict) and (r.get("resume") or r.get("traduction")):
-                icone = "🎙️ Audio" if genre == "audio" else "🎥 Vidéo"
-                morceaux.append("%s (langue : %s) — %s Traduction : %s" % (
-                    icone, r.get("langue", "?"), str(r.get("resume", "")).strip(),
-                    str(r.get("traduction", "")).strip()))
-                a["ia"] = True
-                print("OK   IA média", genre, "langue", r.get("langue"))
+                langue = str(r.get("langue", "?")).strip() or "?"
+                trad = str(r.get("traduction", "")).strip()
+                res = str(r.get("resume", "")).strip()
+                inutile = ((not trad and not res)
+                           or "impossible" in (trad + " " + res).lower())
+                print("OK   IA média", genre, "langue", langue,
+                      "(non traduit)" if inutile else "(traduit)")
+                if inutile:
+                    langues.append(langue)
+                    morceaux.append(
+                        "🎙️ %s en %s (langue probable) : non traduit "
+                        "automatiquement. Écoute le fichier joint à l'email."
+                        % (nom_genre, langue))
+                    a_joindre.append((nom_f, mime, donnees))
+                else:
+                    traduit_ok = True
+                    meilleur = meilleur or res or trad
+                    morceaux.append("🎙️ %s (langue : %s) — %s Traduction : %s"
+                                    % (nom_genre, langue, res, trad))
             else:
-                morceaux.append("(%s : transcription impossible pour le moment)" % genre)
+                morceaux.append("(%s : transcription impossible pour le moment). "
+                                "Écoute le fichier joint à l'email." % genre)
+                a_joindre.append((nom_f, mime, donnees))
         base = a.get("_texte", "").strip()
         a["resume"] = ((base + " ") if base else "") + " ".join(morceaux)
-        if not base and a.get("ia"):
-            a["titre"] = a["resume"][:90]
+        if traduit_ok:
+            a["ia"] = True
+        if not base:
+            if traduit_ok and meilleur:
+                titre = meilleur[:90]
+                if "." in titre[20:]:
+                    titre = titre[:titre.index(".", 20) + 1]
+                elif len(meilleur) > 90:
+                    titre = titre.rsplit(" ", 1)[0] + "…"
+                a["titre"] = titre
+            elif a_joindre:
+                a["titre"] = "Vocal à écouter" + (
+                    " (langue probable : %s)" % langues[0] if langues else "")
         type_, urgent, lieu = classer_texte(a["titre"] + " " + a["resume"])
         if urgent:
             a["niveau"] = "URGENT"
@@ -507,6 +542,9 @@ def transcrire_medias(items):
             a["type"] = type_
         if a["lieu"] == "non précisé":
             a["lieu"] = lieu
+        if a_joindre and not traduit_ok:
+            a["type"] = "Vocal à écouter"
+        a["_audios_a_joindre"] = a_joindre
         a.pop("_medias", None)
 
 # ------------------------------------------------- LECTURE DES VRAIS ARTICLES
@@ -750,6 +788,10 @@ def carte(a):
         fichier = ('<div style="font-size:12px;color:#444;margin:2px 0 6px">'
                    '📎 Image jointe à cet email : <b>%s</b></div>'
                    % html.escape(a["fichier_image"]))
+    if a.get("fichiers_audio"):
+        fichier += ('<div style="font-size:12px;color:#444;margin:2px 0 6px">'
+                    '🎙️ Vocal joint à cet email : <b>%s</b></div>'
+                    % html.escape(", ".join(a["fichiers_audio"])))
     bloc = html.escape(texte_whatsapp(a)).replace("\n", "<br>")
     lien = ""
     if a["lien"]:
@@ -788,8 +830,9 @@ def page(titre, infos):
                 'border-radius:6px;padding:8px;font-size:12px;color:#333;'
                 'margin:8px 0">Pour WhatsApp : touche 3 fois le texte du '
                 'cadre vert, puis <b>Copier</b> et colle-le dans WhatsApp. '
-                'Pour l\'image : ouvre la pièce jointe <b>image-N</b> en bas '
-                'de l\'email, puis <b>Partager</b> et choisis WhatsApp.</div>')
+                'Pour une image ou un vocal : ouvre la pièce jointe <b>image-N</b> ou '
+                '<b>vocal-N</b> en bas de l\'email, puis <b>Partager</b> et '
+                'choisis WhatsApp.</div>')
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -829,15 +872,17 @@ def telecharger_image(url):
 def preparer_images(infos):
     """Télécharge les images des infos pour les joindre à l'email."""
     res = []
+    total = 0
     for a in infos:
         if len(res) >= MAX_IMAGES:
             break
         if not a.get("image"):
             continue
         r = telecharger_image(a["image"])
-        if not r:
+        if not r or total + len(r[0]) > 8 * 1024 * 1024:
             continue
         data, sub = r
+        total += len(data)
         nom = "image-%d.%s" % (a["num"], "jpg" if sub == "jpeg" else sub)
         a["fichier_image"] = nom
         res.append((nom, data, sub))
@@ -845,7 +890,7 @@ def preparer_images(infos):
     return res
 
 # ----------------------------------------------------------------- EMAIL
-def envoyer(sujet, contenu_html, images=()):
+def envoyer(sujet, contenu_html, images=(), audios=()):
     user = os.environ.get("GMAIL_USER", "").strip()
     mdp = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
     dest = os.environ.get("MAIL_TO", "").strip() or user
@@ -861,6 +906,13 @@ def envoyer(sujet, contenu_html, images=()):
     msg.attach(corps)
     for nom_f, data, sub in images:
         p = MIMEImage(data, _subtype=sub)
+        p.add_header("Content-Disposition", "attachment", filename=nom_f)
+        msg.attach(p)
+    for nom_f, mime, data in audios:
+        genre_, _, sous = mime.partition("/")
+        p = MIMEBase(genre_ or "audio", sous or "ogg")
+        p.set_payload(data)
+        encoders.encode_base64(p)
         p.add_header("Content-Disposition", "attachment", filename=nom_f)
         msg.attach(p)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
@@ -947,11 +999,25 @@ def main():
     for i, a in enumerate(choisies, 1):
         a["num"] = i
     images = preparer_images(choisies)
+    audios = []
+    total_audio = 0
+    for a in choisies:
+        noms = []
+        for k, (nom_o, mime, data) in enumerate(a.get("_audios_a_joindre", []), 1):
+            if total_audio + len(data) > TAILLE_MAX_AUDIOS:
+                break
+            ext = os.path.splitext(nom_o)[1] or ".opus"
+            nom = "vocal-%d%s%s" % (a["num"], ("-%d" % k) if k > 1 else "", ext)
+            audios.append((nom, mime, data))
+            noms.append(nom)
+            total_audio += len(data)
+        if noms:
+            a["fichiers_audio"] = noms
     sujet ="VEILLE Mali/Niger — %d urgente(s), %d autre(s), %d WhatsApp — %s" % (
         len(urgentes), len(normales), len(messages_wa), maintenant)
     if urgentes:
         sujet = "🚨 " + sujet
-    if envoyer(sujet, page("Veille sécurité — " + maintenant, choisies), images):
+    if envoyer(sujet, page("Veille sécurité — " + maintenant, choisies), images, audios):
         deja += [a["id"] for a in choisies]
         sauver_deja(deja)
         urgences = [a for a in choisies if a["niveau"] == "URGENT"
