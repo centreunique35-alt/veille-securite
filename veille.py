@@ -31,6 +31,10 @@ FICHIER_DEJA = "deja_envoye.json"
 AGE_MAX_HEURES = 48
 MAX_URGENTES = 10
 MAX_NORMALES = 5
+# Résumé + traduction en français par l'IA Gemini (clé GEMINI_API_KEY sur GitHub).
+# Mets False pour que les messages de tes groupes WhatsApp ne soient JAMAIS
+# envoyés à Google (ils resteront tels quels dans le rapport).
+IA_POUR_WHATSAPP = True
 
 # ----------------------------------------------------------------- SOURCES
 def gnews(q):
@@ -355,6 +359,84 @@ def lire_whatsapp(deja):
         print("ERREUR WhatsApp/Gmail ->", e)
     return infos
 
+# ------------------------------------------------- RESUME + TRADUCTION (IA)
+API_GEMINI = "https://generativelanguage.googleapis.com/v1beta/"
+
+def appel_gemini(chemin, cle, corps=None):
+    donnees = json.dumps(corps).encode("utf-8") if corps is not None else None
+    req = urllib.request.Request(API_GEMINI + chemin, data=donnees, headers={
+        "Content-Type": "application/json", "x-goog-api-key": cle})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def modeles_gemini(cle):
+    """Choisit automatiquement des modèles 'flash' disponibles."""
+    liste = appel_gemini("models?pageSize=200", cle).get("models", [])
+    bons = []
+    for m in liste:
+        nom_m = m.get("name", "").replace("models/", "")
+        interdits = ("image", "tts", "live", "audio", "lite", "thinking",
+                     "exp", "robotics", "computer")
+        ok = ("flash" in nom_m
+              and "generateContent" in m.get("supportedGenerationMethods", [])
+              and not any(x in nom_m for x in interdits))
+        if ok:
+            bons.append(nom_m)
+    # les "latest" d'abord, puis les autres du plus récent au plus ancien
+    latest = [n for n in bons if n.endswith("latest")]
+    autres = sorted([n for n in bons if not n.endswith("latest")], reverse=True)
+    return (latest + autres)[:3]
+
+def resumer_en_francais(infos):
+    """Remplace titre/résumé par une version courte en français (si possible)."""
+    cle = os.environ.get("GEMINI_API_KEY", "").strip()
+    cibles = [a for a in infos if IA_POUR_WHATSAPP or not a.get("wa")]
+    if not cle or not cibles:
+        return
+    cibles = cibles[:40]
+    blocs = []
+    for i, a in enumerate(cibles, 1):
+        blocs.append("n=%d\nTitre: %s\nTexte: %s" % (
+            i, a["titre"][:200], (a["resume"] or a["titre"])[:600]))
+    consigne = (
+        "Tu aides une veille sécurité (Mali, Niger, Burkina Faso). Pour chaque "
+        "information ci-dessous, écris EN FRANÇAIS un titre court (traduit si "
+        "besoin) et un résumé de 1 à 2 phrases courtes : qui, quoi, où, quand si "
+        "c'est connu. N'invente rien, utilise seulement le texte donné. Si le "
+        "texte est dans une langue que tu comprends mal (bambara, songhaï, "
+        "haoussa...), écris « Traduction incertaine » dans le résumé. Réponds "
+        "uniquement par une liste JSON d'objets {\"n\": numéro, \"titre\": "
+        "\"...\", \"resume\": \"...\"}.\n\n" + "\n\n".join(blocs))
+    corps = {"contents": [{"parts": [{"text": consigne}]}],
+             "generationConfig": {"responseMimeType": "application/json",
+                                  "temperature": 0.2}}
+    try:
+        modeles = modeles_gemini(cle)
+    except Exception as e:
+        print("ERREUR IA (liste des modèles) ->", e)
+        return
+    for modele in modeles:
+        try:
+            rep = appel_gemini("models/%s:generateContent" % modele, cle, corps)
+            texte = rep["candidates"][0]["content"]["parts"][0]["text"]
+            texte = re.sub(r"^```(?:json)?|```$", "", texte.strip()).strip()
+            resultats = json.loads(texte)
+            nb = 0
+            for r in resultats:
+                n = int(r.get("n", 0))
+                if 1 <= n <= len(cibles) and r.get("resume"):
+                    a = cibles[n - 1]
+                    a["resume_orig"] = a["resume"]
+                    a["resume"] = str(r["resume"]).strip()
+                    if r.get("titre"):
+                        a["titre"] = str(r["titre"]).strip()
+                    a["ia"] = True
+                    nb += 1
+            print("OK   IA", modele, nb, "info(s) résumée(s)")
+            return
+        except Exception as e:
+            print("ERREUR IA", modele, "->", e)
+
 # ----------------------------------------------------------------- HTML
 def carte(a):
     urgent = a["niveau"] == "URGENT"
@@ -364,8 +446,10 @@ def carte(a):
     resume = a["resume"][:limite_resume]
     if len(a["resume"]) > limite_resume:
         resume += "…"
+    if a.get("ia"):
+        resume = "🤖 " + resume
     if a["lien"]:
-        lien_html = ('<div style="margin-top:8px"><a href="%s" style="color:%s;'
+        lien_html =('<div style="margin-top:8px"><a href="%s" style="color:%s;'
                      'font-weight:bold">Lire l\'article</a></div>'
                      % (html.escape(a["lien"]), couleur))
     else:
@@ -474,6 +558,7 @@ def main():
     if not choisies:
         print("Rien de nouveau : aucun email envoyé.")
         return
+    resumer_en_francais(choisies)
     sujet = "VEILLE Mali/Niger — %d urgente(s), %d autre(s), %d WhatsApp — %s" % (
         len(urgentes), len(normales), len(messages_wa), maintenant)
     if urgentes:
