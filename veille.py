@@ -723,6 +723,27 @@ def envoyer_whatsapp(infos):
         except Exception as e:
             print("ERREUR WhatsApp (CallMeBot) ->", e)
 
+def envoyer_ntfy(infos):
+    """Alerte sur le téléphone via l'application ntfy (secret NTFY_TOPIC)."""
+    sujet = os.environ.get("NTFY_TOPIC", "").strip()
+    if not sujet or not infos:
+        return
+    for a in infos[:5]:
+        texte = "[%s] %s" % (a["lieu"], a["titre"])
+        if a["resume"] and a["resume"] != a["titre"]:
+            texte += "\n" + a["resume"][:300]
+        if a["lien"]:
+            texte += "\n" + a["lien"]
+        req = urllib.request.Request(
+            "https://ntfy.sh/" + quote(sujet),
+            data=texte.encode("utf-8"),
+            headers={"Priority": "high", "Tags": "rotating_light"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                print("ntfy : réponse", r.status)
+        except Exception as e:
+            print("ERREUR ntfy ->", e)
+
 # ----------------------------------------------------------------- PRINCIPAL
 def main():
     infos = collecter()
@@ -757,8 +778,10 @@ def main():
     if envoyer(sujet, page("Veille sécurité — " + maintenant, choisies)):
         deja += [a["id"] for a in choisies]
         sauver_deja(deja)
-        envoyer_whatsapp([a for a in choisies if a["niveau"] == "URGENT"
-                          and (WHATSAPP_ENVOI_GROUPES or not a.get("wa"))])
+        urgences = [a for a in choisies if a["niveau"] == "URGENT"
+                    and (WHATSAPP_ENVOI_GROUPES or not a.get("wa"))]
+        envoyer_whatsapp(urgences)
+        envoyer_ntfy(urgences)
 
 if __name__ == "__main__":
     main()
