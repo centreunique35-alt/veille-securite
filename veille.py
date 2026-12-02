@@ -13,6 +13,7 @@ import re
 import json
 import html
 import hashlib
+import base64
 import time
 import email
 import imaplib
@@ -36,6 +37,10 @@ MAX_NORMALES = 5
 # Mets False pour que les messages de tes groupes WhatsApp ne soient JAMAIS
 # envoyés à Google (ils resteront tels quels dans le rapport).
 IA_POUR_WHATSAPP = True
+# Envoi des urgences sur WhatsApp via CallMeBot (secret CALLMEBOT sur GitHub,
+# format "numero:cle", plusieurs séparés par des virgules).
+# False = les messages de tes groupes ne sont JAMAIS envoyés à CallMeBot.
+WHATSAPP_ENVOI_GROUPES = False
 
 # ----------------------------------------------------------------- SOURCES
 def gnews(q):
@@ -272,7 +277,11 @@ def lire_corps(msg):
         type_ = part.get_content_type()
         nom_fichier = part.get_filename()
         if nom_fichier or not type_.startswith("text/"):
-            pieces.append((decoder(nom_fichier or "fichier"), type_))
+            nom_pj = decoder(nom_fichier or "fichier")
+            donnees = None
+            if type_de_piece(type_, nom_pj) in ("audio", "vidéo"):
+                donnees = part.get_payload(decode=True)
+            pieces.append((nom_pj, type_, donnees))
             continue
         brut = part.get_payload(decode=True)
         if brut is None:
@@ -345,22 +354,155 @@ def lire_whatsapp(deja):
             generique = (not sujet) or ("whatsapp" in sujet.lower())
             titre = (texte[:90] if (generique and texte) else sujet) or "Message WhatsApp"
             resume = texte
-            pj = [type_de_piece(t, n) for n, t in pieces]
+            pj = [type_de_piece(t, n) for n, t, _ in pieces]
+            medias = [p for p in pieces
+                      if type_de_piece(p[1], p[0]) in ("audio", "vidéo")]
             if pj:
                 resume += "  📎 Pièce jointe : " + ", ".join(sorted(set(pj)))
-                if "audio" in pj or "vidéo" in pj:
-                    resume += " (la transcription n'est pas encore active)"
             infos.append({
                 "source": "Groupes WhatsApp", "titre": titre, "lien": "",
                 "resume": resume.strip(), "date": date, "image": "",
                 "type": type_, "lieu": lieu, "id": ident, "wa": True,
                 "niveau": "URGENT" if (fort or (accident and victimes)) else "NORMAL",
+                "_texte": texte, "_medias": medias,
             })
         m.logout()
         print("OK   WhatsApp/Gmail", len(infos), "nouveau(x) message(s)")
     except Exception as e:
         print("ERREUR WhatsApp/Gmail ->", e)
     return infos
+
+# ------------------------------------------------- AUDIO / VIDEO (IA)
+MAX_MEDIAS = 3                       # audios/vidéos traités par lancement
+TAILLE_MAX_MEDIA = 12 * 1024 * 1024  # 12 Mo maximum par fichier
+
+def mime_de(type_, nom_fichier):
+    n = nom_fichier.lower()
+    table = [(".opus", "audio/ogg"), (".ogg", "audio/ogg"), (".mp3", "audio/mp3"),
+             (".m4a", "audio/aac"), (".aac", "audio/aac"), (".wav", "audio/wav"),
+             (".mp4", "video/mp4"), (".3gp", "video/3gpp"), (".mov", "video/quicktime")]
+    for ext, mt in table:
+        if n.endswith(ext):
+            return mt
+    return type_
+
+def classer_texte(texte):
+    tout = norm(texte[:800])
+    fort = contient(tout, FORTS)
+    accident = contient(tout, ACCIDENT)
+    victimes = contient(tout, VICTIMES)
+    if fort:
+        type_ = "Attaque / conflit"
+    elif accident:
+        type_ = "Accident"
+    elif contient(tout, POLITIQUE):
+        type_ = "Politique"
+    else:
+        type_ = "Autre"
+    lieu = "non précisé"
+    for affiche, cle_lieu in LIEUX:
+        if contient(tout, [cle_lieu]):
+            lieu = affiche
+            break
+    return type_, bool(fort or (accident and victimes)), lieu
+
+def generer_json(parties, cle, modeles):
+    corps = {"contents": [{"parts": parties}],
+             "generationConfig": {"responseMimeType": "application/json",
+                                  "temperature": 0.2}}
+    for modele in modeles:
+        rep = None
+        for essai in (1, 2):
+            try:
+                rep = appel_gemini("models/%s:generateContent" % modele, cle, corps)
+                break
+            except urllib.error.HTTPError as e:
+                print("ERREUR IA média", modele, "-> HTTP", e.code, "(essai %d)" % essai)
+                if e.code in (429, 500, 503) and essai == 1:
+                    time.sleep(12)
+                    continue
+                break
+            except Exception as e:
+                print("ERREUR IA média", modele, "->", e)
+                break
+        if rep is None:
+            continue
+        try:
+            texte = rep["candidates"][0]["content"]["parts"][0]["text"]
+            texte = re.sub(r"^```(?:json)?|```$", "", texte.strip()).strip()
+            return json.loads(texte)
+        except Exception as e:
+            print("ERREUR IA média (réponse illisible)", modele, "->", e)
+    return None
+
+def transcrire_medias(items):
+    """Écoute les audios / vidéos transférés, les traduit et les résume en français."""
+    a_faire = [a for a in items if a.get("_medias")]
+    if not a_faire:
+        return
+    cle = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not cle or not IA_POUR_WHATSAPP:
+        for a in a_faire:
+            a["resume"] += " (transcription désactivée)"
+            a.pop("_medias", None)
+        return
+    try:
+        modeles = modeles_gemini(cle)
+    except Exception as e:
+        print("ERREUR IA (liste des modèles, médias) ->", e)
+        for a in a_faire:
+            a["resume"] += " (transcription impossible pour le moment)"
+            a.pop("_medias", None)
+        return
+    consigne = (
+        "Tu aides une veille sécurité (Mali, Niger, Burkina Faso). Écoute "
+        "attentivement cet enregistrement. Réponds uniquement en JSON : "
+        "{\"langue\": \"langue parlée (français, bambara, songhaï, haoussa, "
+        "anglais, arabe, autre)\", \"traduction\": \"ce qui est dit, traduit "
+        "fidèlement en français, sans rien ajouter\", \"resume\": \"résumé en "
+        "1 à 2 phrases courtes : qui, quoi, où, quand si c'est dit\"}. Si tu "
+        "ne comprends pas la langue ou si l'audio est inaudible, écris dans "
+        "traduction : \"Traduction impossible (langue non comprise ou audio peu "
+        "clair)\" et n'invente rien.")
+    nb = 0
+    for a in a_faire:
+        morceaux = []
+        for nom_f, type_, donnees in a["_medias"]:
+            genre = type_de_piece(type_, nom_f)
+            if donnees is None or len(donnees) > TAILLE_MAX_MEDIA:
+                morceaux.append("(%s trop volumineux pour être transcrit)" % genre)
+                continue
+            if nb >= MAX_MEDIAS:
+                morceaux.append("(%s non transcrit : limite atteinte pour ce lancement)" % genre)
+                continue
+            nb += 1
+            parties = [{"inline_data": {"mime_type": mime_de(type_, nom_f),
+                                        "data": base64.b64encode(donnees).decode("ascii")}},
+                       {"text": consigne}]
+            r = generer_json(parties, cle, modeles)
+            if isinstance(r, list) and r:
+                r = r[0]
+            if isinstance(r, dict) and (r.get("resume") or r.get("traduction")):
+                icone = "🎙️ Audio" if genre == "audio" else "🎥 Vidéo"
+                morceaux.append("%s (langue : %s) — %s Traduction : %s" % (
+                    icone, r.get("langue", "?"), str(r.get("resume", "")).strip(),
+                    str(r.get("traduction", "")).strip()))
+                a["ia"] = True
+                print("OK   IA média", genre, "langue", r.get("langue"))
+            else:
+                morceaux.append("(%s : transcription impossible pour le moment)" % genre)
+        base = a.get("_texte", "").strip()
+        a["resume"] = ((base + " ") if base else "") + " ".join(morceaux)
+        if not base and a.get("ia"):
+            a["titre"] = a["resume"][:90]
+        type_, urgent, lieu = classer_texte(a["titre"] + " " + a["resume"])
+        if urgent:
+            a["niveau"] = "URGENT"
+        if a["type"] == "Autre":
+            a["type"] = type_
+        if a["lieu"] == "non précisé":
+            a["lieu"] = lieu
+        a.pop("_medias", None)
 
 # ------------------------------------------------- RESUME + TRADUCTION (IA)
 API_GEMINI = "https://generativelanguage.googleapis.com/v1beta/"
@@ -397,7 +539,8 @@ def modeles_gemini(cle):
 def resumer_en_francais(infos):
     """Remplace titre/résumé par une version courte en français (si possible)."""
     cle = os.environ.get("GEMINI_API_KEY", "").strip()
-    cibles = [a for a in infos if IA_POUR_WHATSAPP or not a.get("wa")]
+    cibles = [a for a in infos
+              if not a.get("ia") and (IA_POUR_WHATSAPP or not a.get("wa"))]
     if not cle or not cibles:
         return
     cibles = cibles[:40]
@@ -464,7 +607,7 @@ def carte(a):
     urgent = a["niveau"] == "URGENT"
     couleur = "#c62828" if urgent else "#1565c0"
     d = a["date"].strftime("%d/%m/%Y %H:%M UTC") if a["date"] else "date inconnue"
-    limite_resume = 500 if a.get("wa") else 220
+    limite_resume = 800 if a.get("wa") else 220
     resume = a["resume"][:limite_resume]
     if len(a["resume"]) > limite_resume:
         resume += "…"
@@ -555,6 +698,31 @@ def sauver_deja(liste):
     with open(FICHIER_DEJA, "w", encoding="utf-8") as f:
         json.dump(liste[-3000:], f)
 
+# ----------------------------------------------------------------- WHATSAPP
+def envoyer_whatsapp(infos):
+    reglage = os.environ.get("CALLMEBOT", "").strip()
+    if not reglage or not infos:
+        return
+    lignes = []
+    for a in infos[:5]:
+        ligne = "• [%s] %s" % (a["lieu"], a["titre"])
+        if a["lien"]:
+            ligne += "\n" + a["lien"]
+        lignes.append(ligne)
+    texte = ("🚨 VEILLE Mali/Niger — %d urgence(s)\n\n" % len(infos)
+             + "\n\n".join(lignes))[:1500]
+    for dest in reglage.split(","):
+        if ":" not in dest:
+            continue
+        tel, cle = dest.strip().split(":", 1)
+        url = ("https://api.callmebot.com/whatsapp.php?phone=%s&text=%s&apikey=%s"
+               % (quote(tel.strip()), quote(texte), quote(cle.strip())))
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                print("WhatsApp (CallMeBot) : réponse", r.status)
+        except Exception as e:
+            print("ERREUR WhatsApp (CallMeBot) ->", e)
+
 # ----------------------------------------------------------------- PRINCIPAL
 def main():
     infos = collecter()
@@ -573,6 +741,7 @@ def main():
     urgentes = [a for a in nouvelles if a["niveau"] == "URGENT"][:MAX_URGENTES]
     normales = [a for a in nouvelles if a["niveau"] != "URGENT"][:MAX_NORMALES]
     messages_wa = lire_whatsapp(deja)[:30]
+    transcrire_medias(messages_wa)
     if MODE == "urgent":
         normales = []
         messages_wa = [a for a in messages_wa if a["niveau"] == "URGENT"]
@@ -588,6 +757,8 @@ def main():
     if envoyer(sujet, page("Veille sécurité — " + maintenant, choisies)):
         deja += [a["id"] for a in choisies]
         sauver_deja(deja)
+        envoyer_whatsapp([a for a in choisies if a["niveau"] == "URGENT"
+                          and (WHATSAPP_ENVOI_GROUPES or not a.get("wa"))])
 
 if __name__ == "__main__":
     main()
